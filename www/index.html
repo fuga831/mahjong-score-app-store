@@ -859,6 +859,16 @@
     padding:6px 9px;
     margin-bottom:8px;
   }
+  .room-live-badge{
+    cursor:pointer;
+    font-weight:700;
+  }
+  .room-viewers-names{
+    margin-top:4px;
+    font-size:.66rem;
+    color:var(--ivory-dim);
+    opacity:.85;
+  }
 
   /* ---- 演出モード：終局ボタン・順位発表 ---- */
   .reveal-btn{
@@ -3706,9 +3716,14 @@ const CloudSync = {
       await this.syncIncomingMatchHistory();
       if (logState.room && logState.room.roomId) {
         this.subscribeRoom(logState.room.roomId);
-      } else {
-        await this.checkActiveRoomInvite();
+        this.subscribeViewers(logState.room.roomId);
+        if (!logState.room.isHost) this.startViewerPresence(logState.room.roomId);
       }
+      // 自分が同卓者として指定されたactiveな卓を常時リアルタイムに監視する
+      // (既に卓にいる間は_handleRoomInviteSnapshot側の先頭チェックで無視される。
+      // これにより、卓が終了して単独モードへ戻った後も、別の新しい卓の招待を
+      // 次回起動を待たずその場で検出できる)。
+      this.subscribeRoomInvites();
     } catch (e) { /* オフライン等では静かに諦め、ローカル単独モードとして動作継続 */ }
   },
 
@@ -4207,13 +4222,69 @@ const CloudSync = {
     } catch (e) { /* オフライン時はローカルのmatchHistoryのみで継続 */ }
   },
 
-  // 自分が同卓者として指定され、既に進行中の卓があれば(自分がその時アプリを
-  // 開いていなくても構わない設計のため)、次に開いた時に見つけて閲覧モードで参加する。
-  async checkActiveRoomInvite(){
+  // 放置された卓(代表入力者が離脱したまま誰もsyncRoomStateしていない卓)に
+  // 誤って参加しないよう、updatedAt(無ければcreatedAt)がこの時間以上前の
+  // 卓は候補から除外する。
+  ROOM_STALE_MS: 12 * 60 * 60 * 1000,
+  // 自分が同卓者として指定され、既に進行中の卓がある候補一覧(Firestoreの
+  // クエリ結果。array-contains+status==activeで絞り込み済み)から、実際に
+  // 参加する1件を選んで閲覧モードに入る。複数ヒットした場合は一番最近
+  // 更新された卓を選ぶ。既に卓にいる(ホスト・閲覧者とも)間は何もしない。
+  _handleRoomInviteSnapshot(docs){
+    if (logState.room) return;
+    const myUid = logState.account.uid;
+    const now = Date.now();
+    const candidates = (docs || []).filter(d => d.data
+      && d.data.hostUid !== myUid
+      && (now - (d.data.updatedAt || d.data.createdAt || 0)) <= this.ROOM_STALE_MS);
+    if (candidates.length === 0) return;
+    candidates.sort((a, b) => (b.data.updatedAt || b.data.createdAt || 0) - (a.data.updatedAt || a.data.createdAt || 0));
+    const roomDoc = candidates[0];
+    const data = roomDoc.data;
+    logState.room = { roomId: roomDoc.id, isHost: false, hostUid: data.hostUid, participants: data.participants };
+    logState.ui.roomView = {
+      settings: data.settings || logState.settings,
+      hanchans: data.hanchans || [], chips: data.chips || {},
+      revealActive: !!data.revealActive, revealStep: data.revealStep || 0, revealPeek: !!data.revealPeek,
+    };
+    saveLogState();
+    this.subscribeRoom(roomDoc.id);
+    this.subscribeViewers(roomDoc.id);
+    this.startViewerPresence(roomDoc.id);
+    scheduleRenderApp();
+  },
+  _inviteListenerId: null,
+  // 自分が同卓者として指定されたactiveな卓を、アプリの起動中もリアルタイムに
+  // 検出し続ける(以前は起動時の一度きりのクエリだったため、既にアプリを
+  // 開いている間に卓が作られても次回起動まで気付けなかった)。
+  async subscribeRoomInvites(){
+    if (!this.isAvailable() || this._inviteListenerId) return;
+    try {
+      const Firestore = window.Capacitor.Plugins && window.Capacitor.Plugins.FirebaseFirestore;
+      const myUid = logState.account.uid;
+      if (!myUid) return;
+      const listener = await Firestore.addCollectionSnapshotListener({
+        reference: 'rooms',
+        compositeFilter: { type: 'and', queryConstraints: [
+          { type: 'where', fieldPath: 'participantUids', opStr: 'array-contains', value: myUid },
+          { type: 'where', fieldPath: 'status', opStr: '==', value: 'active' },
+        ] },
+      }, (event) => {
+        if (!event) return;
+        this._handleRoomInviteSnapshot(event.snapshots || []);
+      });
+      this._inviteListenerId = listener && listener.callbackId;
+    } catch (e) { /* オフライン時は次回のイベント・recheckActiveRoomで再試行される */ }
+  },
+  // アプリがフォアグラウンドに戻った時の保険。上のリアルタイム購読が
+  // バックグラウンド中にOS側で切断されていた場合に備え、一度だけ
+  // 明示的に再クエリする(既に卓にいる場合は何もしない)。
+  async recheckActiveRoom(){
     if (!this.isAvailable() || logState.room) return;
     try {
       const Firestore = window.Capacitor.Plugins && window.Capacitor.Plugins.FirebaseFirestore;
       const myUid = logState.account.uid;
+      if (!myUid) return;
       const res = await Firestore.getCollection({
         reference: 'rooms',
         compositeFilter: { type: 'and', queryConstraints: [
@@ -4221,20 +4292,8 @@ const CloudSync = {
           { type: 'where', fieldPath: 'status', opStr: '==', value: 'active' },
         ] },
       });
-      const docs = (res && res.snapshots) || [];
-      if (docs.length === 0) return;
-      const roomDoc = docs[0];
-      const data = roomDoc.data;
-      if (data.hostUid === myUid) return; // 自分がホストの卓は対象外(通常はここに来ない)
-      logState.room = { roomId: roomDoc.id, isHost: false, hostUid: data.hostUid, participants: data.participants };
-      logState.hanchans = data.hanchans || [];
-      logState.chips = data.chips || {};
-      logState.ui.revealActive = !!data.revealActive;
-      logState.ui.revealStep = data.revealStep || 0;
-      logState.ui.revealPeek = !!data.revealPeek;
-      saveLogState();
-      await this.subscribeRoom(roomDoc.id);
-    } catch (e) { /* オフライン時は次回起動時に再試行される */ }
+      this._handleRoomInviteSnapshot((res && res.snapshots) || []);
+    } catch (e) { /* オフライン時は諦める */ }
   },
 
   // participants: [{ slot, uid, name, isGuest }]
@@ -4244,12 +4303,13 @@ const CloudSync = {
       const Firestore = window.Capacitor.Plugins && window.Capacitor.Plugins.FirebaseFirestore;
       const roomId = 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
       const participantUids = participants.filter(p => p.uid).map(p => p.uid);
+      const now = Date.now();
       await Firestore.setDocument({
         reference: `rooms/${roomId}`,
         data: {
           hostUid: logState.account.uid,
           participants, participantUids,
-          status: 'active', createdAt: Date.now(),
+          status: 'active', createdAt: now, updatedAt: now,
           settings: logState.settings, hanchans: logState.hanchans, chips: logState.chips,
           revealActive: false, revealStep: 0, revealPeek: false,
         },
@@ -4282,25 +4342,101 @@ const CloudSync = {
         if (!logState.room.isHost) {
           if (data.status === 'ended') {
             // 代表入力者が対局を終了した。閲覧者側もこの卓から離れ、単独モードに戻る。
+            // roomViewを破棄するだけで、自分の本来のsettings/hanchans/chipsは
+            // そもそも一度も書き換えていないため、これだけで自然に元の状態へ戻る。
             // 自動配信された確定記録は、次のmatchHistory同期(次回起動時など)で届く。
             logState.room = null;
+            logState.ui.roomView = null;
+            logState.ui.roomViewerList = [];
             saveLogState();
             this.leaveRoom();
+            this.unsubscribeViewers();
+            this.stopViewerPresence(roomId);
             this.syncIncomingMatchHistory().then(() => scheduleRenderApp());
             return;
           }
-          // 閲覧者は受信データをそのまま反映するのみ(自分では書き込まない)
-          logState.hanchans = data.hanchans || [];
-          logState.chips = data.chips || {};
-          logState.ui.revealActive = !!data.revealActive;
-          logState.ui.revealStep = data.revealStep || 0;
-          logState.ui.revealPeek = !!data.revealPeek;
+          // 閲覧者は受信データをroomView(表示専用の別領域)へ反映するのみで、
+          // 自分の本来のlogState.settings/hanchans/chipsには一切触れない。
+          logState.ui.roomView = {
+            settings: data.settings || (logState.ui.roomView && logState.ui.roomView.settings) || logState.settings,
+            hanchans: data.hanchans || [], chips: data.chips || {},
+            revealActive: !!data.revealActive, revealStep: data.revealStep || 0, revealPeek: !!data.revealPeek,
+          };
         }
         logState.room.participants = data.participants || logState.room.participants;
         scheduleRenderApp();
       });
       this._roomListenerId = listener && listener.callbackId;
     } catch (e) { /* リアルタイム購読に失敗しても、代表入力者側の操作自体は継続できる */ }
+  },
+  // ---- 視聴者数(プレゼンス): rooms/{roomId}/viewers/{uid} ----
+  // 閲覧者だけが自分のドキュメントを書く(代表入力者は自分の分を書かない。
+  // ホスト自身は卓の存在そのもので「見ている」ことが自明なため)。
+  async _writeViewerPresence(roomId){
+    if (!this.isAvailable() || !roomId || !logState.account.uid) return;
+    try {
+      const Firestore = window.Capacitor.Plugins && window.Capacitor.Plugins.FirebaseFirestore;
+      const me = (logState.room && logState.room.participants || []).find(p => p.uid === logState.account.uid);
+      await Firestore.setDocument({
+        reference: `rooms/${roomId}/viewers/${logState.account.uid}`,
+        data: { name: (me && me.name) || '', lastSeen: Date.now() },
+      });
+    } catch (e) { /* オフライン時は次回のハートビートで再試行される */ }
+  },
+  async _deleteViewerPresence(roomId){
+    if (!this.isAvailable() || !roomId || !logState.account.uid) return;
+    try {
+      const Firestore = window.Capacitor.Plugins && window.Capacitor.Plugins.FirebaseFirestore;
+      await Firestore.deleteDocument({ reference: `rooms/${roomId}/viewers/${logState.account.uid}` });
+    } catch (e) { /* 失敗しても60秒以内に更新が無ければ他の人からは自動的に居なくなったものとして扱われる */ }
+  },
+  _viewerHeartbeatTimer: null,
+  // 卓を表示している間、30秒ごとに自分のプレゼンスドキュメントを更新する。
+  startViewerPresence(roomId){
+    if (!this.isAvailable() || !roomId) return;
+    this.stopViewerPresence(); // 既存のハートビートがあれば止めてから(ドキュメントは消さない。roomIdを渡していないため)
+    this._writeViewerPresence(roomId);
+    this._viewerHeartbeatTimer = setInterval(() => this._writeViewerPresence(roomId), 30000);
+  },
+  // ハートビートを止める。roomIdを渡した場合は、自分のプレゼンスドキュメント
+  // 自体も削除する(アプリがバックグラウンドに行った・卓を離れた時に使う)。
+  stopViewerPresence(roomId){
+    if (this._viewerHeartbeatTimer) { clearInterval(this._viewerHeartbeatTimer); this._viewerHeartbeatTimer = null; }
+    if (roomId) this._deleteViewerPresence(roomId);
+  },
+  _viewersListenerId: null,
+  // 視聴者一覧をリアルタイム購読する(代表入力者・閲覧者の両方が呼ぶ。表示用の
+  // 人数・名前一覧はlogState.ui.roomViewerListへ反映する)。lastSeenが60秒
+  // より古いドキュメントは「既に見ていない」とみなして数えない。
+  async subscribeViewers(roomId){
+    if (!this.isAvailable() || !roomId) return;
+    try {
+      const Firestore = window.Capacitor.Plugins && window.Capacitor.Plugins.FirebaseFirestore;
+      if (this._viewersListenerId) {
+        await Firestore.removeSnapshotListener({ callbackId: this._viewersListenerId }).catch(() => {});
+        this._viewersListenerId = null;
+      }
+      const listener = await Firestore.addCollectionSnapshotListener({ reference: `rooms/${roomId}/viewers` }, (event) => {
+        if (!event) return;
+        if (!logState.room || logState.room.roomId !== roomId) return;
+        const now = Date.now();
+        const docs = event.snapshots || [];
+        logState.ui.roomViewerList = docs
+          .filter(d => d.data && (now - (d.data.lastSeen || 0)) <= 60000)
+          .map(d => ({ uid: d.id, name: (d.data && d.data.name) || '' }));
+        scheduleRenderApp();
+      });
+      this._viewersListenerId = listener && listener.callbackId;
+    } catch (e) { /* リアルタイム購読に失敗しても、人数表示が出ないだけで他の機能は継続できる */ }
+  },
+  unsubscribeViewers(){
+    logState.ui.roomViewerList = [];
+    if (!this._viewersListenerId) return;
+    try {
+      const Firestore = window.Capacitor.Plugins && window.Capacitor.Plugins.FirebaseFirestore;
+      Firestore.removeSnapshotListener({ callbackId: this._viewersListenerId }).catch(() => {});
+    } catch (e) {}
+    this._viewersListenerId = null;
   },
   async leaveRoom(){
     if (!this._roomListenerId) return;
@@ -4572,6 +4708,13 @@ function defaultLogState(){
       tiebreakDealerOpen: false, // 素点同点時の「終局時の親は誰ですか？」確認中か
       pendingHanchanScores: null,   // ↑確定待ちの素点(chooseTiebreakDealerで使う)
       pendingHanchanBusterOf: null, // ↑確定待ちの飛ばした人情報
+      // 閲覧のみの同卓者(isRoomViewerOnly())が代表入力者から受信した表示専用の
+      // コピー。自分の本来のlogState.settings/hanchans/chipsは一切上書きしない
+      // (卓を離れた時、何もしなくても自分の元の状態へ自然に戻るようにするため)。
+      // { settings, hanchans, chips, revealActive, revealStep, revealPeek }
+      roomView: null,
+      roomViewerList: [], // 現在卓を見ている人([{uid,name}])。代表入力者・閲覧者どちらにも表示する
+      roomViewersListOpen: false, // ↑の名前一覧をタップで展開表示中か
       historyOpen: false,       // 対局履歴モーダルを開いているか
       historyView: 'list',      // 'list' | 'detail' | 'stats'
       historyDetailId: null,
@@ -4793,6 +4936,19 @@ try {
     AppPlugin.addListener('appUrlOpen', (data) => {
       if (data && data.url) handleIncomingUrl(data.url);
     });
+    // 同卓ライブ表示: バックグラウンドに行った間は視聴者プレゼンス
+    // (rooms/{roomId}/viewers/{uid})を消しておき(ハートビートも停止)、
+    // フォアグラウンドに戻ったら即座に打ち直す。あわせて、卓のリアルタイム
+    // 検出(CloudSync.subscribeRoomInvites)がバックグラウンド中にOS側で
+    // 切断されていた場合に備え、一度だけ明示的に再確認する。
+    AppPlugin.addListener('appStateChange', ({ isActive }) => {
+      if (isActive) {
+        if (logState.room && !logState.room.isHost) CloudSync.startViewerPresence(logState.room.roomId);
+        CloudSync.recheckActiveRoom();
+      } else {
+        if (logState.room && !logState.room.isHost) CloudSync.stopViewerPresence(logState.room.roomId);
+      }
+    });
   }
 } catch (e) { /* @capacitor/appが無い/未対応環境では何もしない */ }
 // このWebページ自体を直接 ?token=... 付きで開いた場合(GitHub Pages上での動作確認、
@@ -4903,16 +5059,22 @@ async function ensureRoomForCurrentMatch(){
     saveLogState();
     scheduleRenderApp();
     CloudSync.subscribeRoom(roomId);
+    CloudSync.subscribeViewers(roomId);
   }
 }
 // 代表入力者が半荘記録・チップ入力・演出発表するたびに呼び、卓ドキュメントを
-// 最新の進行中データで更新する(閲覧者側は自分では書き込まない)。
+// 最新の進行中データで更新する(閲覧者側は自分では書き込まない)。settingsも
+// 毎回含めることで、対局中にルール設定を変更した場合も閲覧者側へ反映される。
+// updatedAtは、放置された卓に新しい閲覧者が誤って参加しないための鮮度の目印
+// (CloudSync.ROOM_STALE_MS参照)。
 function syncRoomState(){
   if (!logState.room || !logState.room.isHost || !logState.room.roomId) return;
   CloudSync.updateRoom(logState.room.roomId, {
+    settings: logState.settings,
     hanchans: logState.hanchans, chips: logState.chips,
     revealActive: logState.ui.revealActive, revealStep: logState.ui.revealStep,
     revealPeek: logState.ui.revealPeek,
+    updatedAt: Date.now(),
   });
 }
 
@@ -5292,8 +5454,9 @@ function archiveCurrentMatch(){
   }
   // 卓を閉じる(代表入力者以外はこれ以降このroomIdをリアルタイム購読しない)。
   if (logState.room && logState.room.roomId) {
-    CloudSync.updateRoom(logState.room.roomId, { status: 'ended' });
+    CloudSync.updateRoom(logState.room.roomId, { status: 'ended', updatedAt: Date.now() });
     CloudSync.leaveRoom();
+    CloudSync.unsubscribeViewers();
     logState.room = null;
   }
   logState.hanchans = [];
@@ -6843,24 +7006,48 @@ function renderEndMatchControls(isPresentationDone){
   return `<button class="end-match-btn" onclick="requestEndMatch()">${label}</button>`;
 }
 
+// 「見ている人」の人数バッジ。タップで名前一覧を展開する(代表入力者・
+// 閲覧者どちらにも同じものを表示する。CloudSync.subscribeViewersが
+// 60秒以内のlastSeenだけをlogState.ui.roomViewerListへ反映済み)。
+function renderRoomViewersBadge(){
+  const count = logState.ui.roomViewerList.length;
+  const open = logState.ui.roomViewersListOpen;
+  const names = open
+    ? `<div class="room-viewers-names">${
+        count ? logState.ui.roomViewerList.map(v => escapeHtml(v.name || '(名前未設定)')).join('・') : 'まだ誰も見ていません'
+      }</div>`
+    : '';
+  return `<span class="room-live-badge" onclick="toggleRoomViewersList()">🔴 LIVE・${count}人が見ています</span>${names}`;
+}
+function toggleRoomViewersList(){
+  logState.ui.roomViewersListOpen = !logState.ui.roomViewersListOpen;
+  scheduleRenderApp();
+}
 function renderRoomStatusHtml(){
   if (!logState.room) return '';
   if (isRoomViewerOnly()) {
     const hostP = logState.room.participants.find(p => p.uid === logState.room.hostUid);
-    return `<div class="room-status-row">👀 ${hostP ? escapeHtml(hostP.name) + 'さん' : '代表入力者'}の卓に参加中(閲覧のみ・リアルタイム更新)</div>`;
+    return `<div class="room-status-row">👀 ${hostP ? escapeHtml(hostP.name) + 'さん' : '代表入力者'}の卓に参加中(閲覧のみ・リアルタイム更新)・${renderRoomViewersBadge()}</div>`;
   }
-  const linkedCount = (logState.room.participants || []).filter(p => p.uid).length;
-  return `<div class="room-status-row">🔴 卓を公開中・同卓${linkedCount}人にリアルタイム配信中</div>`;
+  return `<div class="room-status-row">${renderRoomViewersBadge()}</div>`;
 }
 
 function renderStickyHeader(s, totals){
+  const viewerOnly = isRoomViewerOnly();
+  // 閲覧のみの同卓者は、代表入力者から受信した表示専用のroomView(自分の
+  // logState.hanchans/settings/ui.reveal*とは別領域)を参照する。これにより
+  // 自分がたまたま別の対局を進行中であっても、その自分のデータには一切触れない。
+  const rv = viewerOnly ? (logState.ui.roomView || { hanchans: [], revealActive: false, revealStep: 0, revealPeek: false }) : null;
+  const hanchansForView = viewerOnly ? (rv.hanchans || []) : logState.hanchans;
+  const presentation = viewerOnly ? !!(rv.settings && rv.settings.presentationMode) : logState.settings.presentationMode;
+  const revealActive = viewerOnly ? !!rv.revealActive : logState.ui.revealActive;
+  const revealStep = viewerOnly ? (rv.revealStep || 0) : logState.ui.revealStep;
+  const revealPeek = viewerOnly ? !!rv.revealPeek : logState.ui.revealPeek;
   // ④: 結果表示(最終結果・演出モードの発表)は、現在のアクティブな枠
   // (activePlayers、座席数固定)ではなく、この対局で実際に半荘へ参加した
   // ことがある全員(participantNamesFor、可変長)を対象にする。控え交代で
   // 座席数より参加者が多くなった対局でも、退いた人の結果を欠落させない。
-  const players = participantNamesFor(logState.hanchans, activePlayers());
-  const presentation = logState.settings.presentationMode;
-  const viewerOnly = isRoomViewerOnly();
+  const players = participantNamesFor(hanchansForView, s.players);
   const modeSwitchHtml = `
     <div class="mode-switch-row">
       <button class="share-icon-btn" onclick="shareCurrentResult()" title="現在の収支をシェア">📤</button>
@@ -6875,6 +7062,8 @@ function renderStickyHeader(s, totals){
     // ①: 「対局を終了する」確認中に入力されている(まだ保存はしていない)
     // ゲーム代金・立て替えた人をもとに、場代込みの金額・支払い一覧をこの
     // 結果発表画面でもその場でプレビューする(対局履歴の詳細と同じ見せ方)。
+    // confirmEndMatchは代表入力者だけが立てられる(requestEndMatch参照)ため、
+    // viewerOnly中は常にfalseのままで、このブロックには入らない。
     let gameFeePerPersonForCards = 0;
     let paymentsPreviewHtml = '';
     if (logState.ui.confirmEndMatch) {
@@ -6891,15 +7080,15 @@ function renderStickyHeader(s, totals){
     return `<div class="sticky-header">${roomStatusHtml}${modeSwitchHtml}${totalCardsHtml(order, totals, topMoney, s.participantLinks, null, gameFeePerPersonForCards)}${renderEndMatchControls(false)}${paymentsPreviewHtml}</div>`;
   }
 
-  if (!logState.ui.revealActive) {
-    const noLog = logState.hanchans.length === 0;
+  if (!revealActive) {
+    const noLog = hanchansForView.length === 0;
     return `<div class="sticky-header">${roomStatusHtml}${modeSwitchHtml}
       <button class="reveal-btn" ${(noLog||viewerOnly) ? 'disabled' : ''} onclick="startReveal()">🎤 終局！結果を発表する</button>
     </div>`;
   }
 
   const groups = revealGroupsFor(players, totals);
-  const done = logState.ui.revealStep >= groups.length;
+  const done = revealStep >= groups.length;
   // 発表順(2位→3位→…→1位)とは別に、表示位置は最初から常に「1位が一番上、
   // 以下2位・3位…」という通常の順位順に固定しておく(案1)。各順位の枠は
   // revealStepがそこまで到達するまで「？」のプレースホルダーのまま、到達したら
@@ -6910,9 +7099,9 @@ function renderStickyHeader(s, totals){
   const rankedGroups = [...groups].sort((a,b) => a.loRank - b.loRank);
   const slotsHtml = rankedGroups.map(g => {
     const revealIndex = groups.indexOf(g);
-    if (done || revealIndex < logState.ui.revealStep) return revealGroupCardHtml(g, totals);
-    if (revealIndex > logState.ui.revealStep) return revealNotYetCardHtml(g);
-    return logState.ui.revealPeek
+    if (done || revealIndex < revealStep) return revealGroupCardHtml(g, totals);
+    if (revealIndex > revealStep) return revealNotYetCardHtml(g);
+    return revealPeek
       ? revealPeekedCardHtml(g, totals, revealIndex === groups.length - 1)
       : revealPendingLabelHtml(g);
   }).join('');
@@ -6933,13 +7122,27 @@ function renderStickyHeader(s, totals){
 }
 
 function renderLog(){
+  const viewerOnly = isRoomViewerOnly();
+  // 閲覧のみの同卓者は、代表入力者から受信した表示専用のroomViewだけを参照し、
+  // 集計・表示する。自分の本来のlogState.settings/hanchans/chipsは一切
+  // 読み書きしない(卓を離れた時、何もしなくても自分の元の状態に戻るようにするため)。
+  if (viewerOnly) {
+    const rv = logState.ui.roomView || { settings: logState.settings, hanchans: [], chips: {} };
+    const rvSettings = rv.settings || logState.settings;
+    const s = { ...rvSettings, players: rvSettings.playerNames.slice(0, rvSettings.playerCount) };
+    const totals = calcTotals(rv.hanchans || [], rv.chips || {}, s);
+    const headerHtml = renderStickyHeader(s, totals);
+    document.getElementById('logTab').innerHTML =
+      headerHtml + renderHanchanForm() + renderHanchanLog(rv.hanchans || [], s, { readOnly: true });
+    return;
+  }
   const s = settingsWithPlayers();
   const totals = calcTotals(logState.hanchans, logState.chips, s);
   const headerHtml = renderStickyHeader(s, totals);
 
   document.getElementById('logTab').innerHTML =
     headerHtml + renderPlayerRosterPanel() + renderSettingsAccordion() + renderChipsAccordion() + renderHanchanForm()
-    + renderHanchanLog(logState.hanchans, s, { readOnly: isRoomViewerOnly() });
+    + renderHanchanLog(logState.hanchans, s, { readOnly: false });
 }
 
 /* =========================================================================
