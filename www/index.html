@@ -800,6 +800,41 @@
     border-top:1px dashed var(--line);
   }
 
+  /* ---- 支払い一覧(「誰が誰にいくら払うか」) ---- */
+  .settlement-payments{
+    margin-top:10px;
+    background:var(--felt-1);
+    border:1px solid var(--line);
+    border-radius:12px;
+    padding:10px 12px;
+  }
+  .settlement-payments-head{
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    font-family:"Zen Maru Gothic",sans-serif;
+    font-weight:700;
+    font-size:.82rem;
+    color:var(--ivory-dim);
+    margin-bottom:8px;
+  }
+  .settlement-payment-row{
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    gap:8px;
+    font-size:.8rem;
+    color:var(--ivory);
+    padding:6px 0;
+    border-top:1px solid var(--line);
+  }
+  .settlement-payment-row:first-of-type{border-top:none;}
+  .settlement-payment-row b{
+    font-variant-numeric:tabular-nums;
+    color:var(--gold-strong);
+    white-space:nowrap;
+  }
+
   /* ---- 演出モード切り替えスイッチ（画面右上） ---- */
   .mode-switch-row{
     display:flex;
@@ -1445,6 +1480,68 @@
     background:var(--felt-1);
   }
 
+  /* ---- 初回起動チュートリアル(4枚スライド) ----
+     文字サイズ設定(html.text-size-large/xlarge)に追従させるため、フォント
+     サイズはすべてrem(他のモーダル・画面と同じ基準)で指定し、固定pxは
+     使わない。 ---- */
+  .tutorial-overlay{
+    position:fixed;
+    inset:0;
+    z-index:55; /* .history-modal-overlay(50)より手前、.fatal-error-overlay(90)より背面 */
+    background:rgba(5,16,12,.86);
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    padding:24px 18px;
+  }
+  .tutorial-card{
+    width:100%;
+    max-width:380px;
+    background:var(--felt-0);
+    border:1px solid var(--line);
+    border-radius:18px;
+    box-shadow:var(--shadow);
+    padding:32px 22px 22px;
+    display:flex;
+    flex-direction:column;
+    align-items:center;
+    text-align:center;
+    gap:10px;
+  }
+  .tutorial-icon{
+    font-size:3rem;
+    line-height:1;
+  }
+  .tutorial-title{
+    font-family:"Zen Maru Gothic",sans-serif;
+    font-weight:900;
+    font-size:1.15rem;
+    color:var(--gold-strong);
+  }
+  .tutorial-body{
+    font-size:.86rem;
+    color:var(--ivory-dim);
+    line-height:1.6;
+  }
+  .tutorial-dots{
+    display:flex;
+    gap:6px;
+    margin:10px 0 4px;
+  }
+  .tutorial-dot{
+    width:7px;height:7px;
+    border-radius:50%;
+    background:var(--line);
+  }
+  .tutorial-dot.active{background:var(--gold);}
+  .tutorial-actions{
+    display:flex;
+    gap:8px;
+    width:100%;
+    margin-top:8px;
+  }
+  .tutorial-actions .preset-btn{flex:1;}
+
   /* ---- その他(利用規約・プライバシーポリシー・バージョン情報) ---- */
   .other-menu-list{display:flex;flex-direction:column;gap:8px;}
   .other-menu-item{
@@ -1915,6 +2012,7 @@
 
 <nav class="bottom-nav" id="bottomNav"></nav>
 <div id="historyModalRoot"></div>
+<div id="tutorialModalRoot"></div>
 <div id="paywallModalRoot"></div>
 <div id="tiebreakDealerModalRoot"></div>
 <div id="accountModalRoot"></div>
@@ -2451,6 +2549,57 @@ function calcGameFeePerPerson(totalFee, roundingUnit, personCount){
   return Math.ceil(totalFee / personCount / unit) * unit;
 }
 
+// 精算収支(baseMoney、チップ込み。calcTotals().money)に場代を適用した、
+// 「各プレイヤーの最終額」を返す。feePlayersは場代を割る対象の全員
+// (控えメンバー含む。withBenchNames参照)で、baseMoneyに無い名前
+// (一度も半荘へ参加しなかった控えメンバー等)は0円から始める。
+// 立て替えた人(payerName)には、1人あたりの場代×人数(=実際に集めた合計)を
+// まるごと加算する。これにより、端数の切り上げで実際のgameFeeより多く
+// 集まった分(オーバー分)も含めて立て替えた人の受け取りになり、全員の
+// 最終額の合計が常にちょうど0になる(gameFeeそのものの端数処理に関わらず
+// ズレが残らない)。gameFeePerPersonが0(未入力・0円)の場合はbaseMoneyの
+// コピーをそのまま返す(精算だけの支払い一覧として扱える)。
+function applyGameFeeToMoney(baseMoney, feePlayers, gameFeePerPerson, payerName){
+  const result = {};
+  feePlayers.forEach(name => { result[name] = baseMoney[name] || 0; });
+  if (!gameFeePerPerson) return result;
+  const personCount = feePlayers.length;
+  feePlayers.forEach(name => { result[name] -= gameFeePerPerson; });
+  if (payerName && payerName in result) {
+    result[payerName] += gameFeePerPerson * personCount;
+  }
+  return result;
+}
+// 各プレイヤーの最終額(amounts: { 名前: +なら受け取り / -なら支払いの円額 })
+// から、「マイナスの人→プラスの人」への支払い一覧を組み立てる。支払い回数が
+// できるだけ少なくなるよう、金額の大きい順に貪欲法でマッチングする
+// (最少回数を厳密に保証するアルゴリズムではないが、実用上十分少ない回数に
+// なる一般的な方法)。戻り値: [{ from, to, amount }](amountは正の整数円)。
+function calcSettlementPayments(amounts){
+  const creditors = [];
+  const debtors = [];
+  Object.keys(amounts).forEach(name => {
+    const v = Math.round(amounts[name]);
+    if (v > 0) creditors.push({ name, amount: v });
+    else if (v < 0) debtors.push({ name, amount: -v });
+  });
+  creditors.sort((a, b) => b.amount - a.amount);
+  debtors.sort((a, b) => b.amount - a.amount);
+  const payments = [];
+  let ci = 0, di = 0;
+  while (ci < creditors.length && di < debtors.length) {
+    const c = creditors[ci];
+    const d = debtors[di];
+    const pay = Math.min(c.amount, d.amount);
+    if (pay > 0) payments.push({ from: d.name, to: c.name, amount: pay });
+    c.amount -= pay;
+    d.amount -= pay;
+    if (c.amount === 0) ci++;
+    if (d.amount === 0) di++;
+  }
+  return payments;
+}
+
 // ④: 半荘のscoreIds(内部の参加者ID。プレイヤーの実アカウントuidとは無関係)を
 // 手がかりに、この対局(hanchans配列)で実際に記録されたことがある「別人」を、
 // 名前の文字列ではなくIDの個数で数え上げる。改名(setPlayerName)は同じIDの
@@ -2841,7 +2990,7 @@ const MONETIZATION_CONFIG = {
   // ▲▲▲ ここまで ▲▲▲
 };
 
-const APP_VERSION = '1.0.2'; // package.jsonのversionと合わせて手動更新(ビルド時の自動注入は未実装)
+const APP_VERSION = '1.0.1'; // package.jsonのversionと合わせて手動更新(ビルド時の自動注入は未実装)
 
 // ハンバーガーメニュー配下の「その他」・購入導線に表示する法務・問い合わせリンク。
 const LEGAL_CONFIG = {
@@ -2980,29 +3129,39 @@ const Native = {
     try { return !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform()); }
     catch (e) { return false; }
   },
+  // ⚠️ capacitor.config.jsonのAdMobブロックにある `requestTrackingAuthorization`
+  // というキーは、このプラグイン(@capacitor-community/admob)のiOS実装
+  // (AdMobPlugin.swift)からもWeb実装からも一切参照されていない
+  // (native側は`requestTrackingAuthorization`という"メソッド"をJSから
+  // 明示的に呼んだ時だけATTrackingManagerのダイアログを出す設計で、
+  // capacitor.config.jsonの同名の設定キーとは無関係の別物)。そのため
+  // NSUserTrackingUsageDescriptionをInfo.plistに用意していても、
+  // ここで明示的に呼び出さない限りトラッキング許可ダイアログは一切
+  // 表示されない。iOS 14+でまだ未確認(notDetermined)の場合のみ要求する。
+  // initAds()(2回目以降の起動)と、初回起動時はチュートリアルを閉じた直後
+  // (closeTutorial参照)の両方から呼ばれる共通処理。
+  async _requestTrackingAuthorizationIfNeeded(){
+    if (!this.isNativeApp()) return;
+    try {
+      const AdMob = window.Capacitor.Plugins && window.Capacitor.Plugins.AdMob;
+      if (!AdMob || !AdMob.trackingAuthorizationStatus || !AdMob.requestTrackingAuthorization) return;
+      const status = await AdMob.trackingAuthorizationStatus();
+      if (status && status.status === 'notDetermined') {
+        await AdMob.requestTrackingAuthorization();
+      }
+    } catch (e) { /* iOS 14未満・Android等では未対応のため無視 */ }
+  },
   /* ---- 広告(AdMob, @capacitor-community/admob想定) ---- */
   async initAds(){
     if (!this.isNativeApp()) return;
     try {
       const AdMob = window.Capacitor.Plugins && window.Capacitor.Plugins.AdMob;
       if (!AdMob) return;
-      // ⚠️ capacitor.config.jsonのAdMobブロックにある `requestTrackingAuthorization`
-      // というキーは、このプラグイン(@capacitor-community/admob)のiOS実装
-      // (AdMobPlugin.swift)からもWeb実装からも一切参照されていない
-      // (native側は`requestTrackingAuthorization`という"メソッド"をJSから
-      // 明示的に呼んだ時だけATTrackingManagerのダイアログを出す設計で、
-      // capacitor.config.jsonの同名の設定キーとは無関係の別物)。そのため
-      // NSUserTrackingUsageDescriptionをInfo.plistに用意していても、
-      // ここで明示的に呼び出さない限りトラッキング許可ダイアログは一切
-      // 表示されない。iOS 14+でまだ未確認(notDetermined)の場合のみ要求する。
-      if (AdMob.trackingAuthorizationStatus && AdMob.requestTrackingAuthorization) {
-        try {
-          const status = await AdMob.trackingAuthorizationStatus();
-          if (status && status.status === 'notDetermined') {
-            await AdMob.requestTrackingAuthorization();
-          }
-        } catch (e) { /* iOS 14未満・Android等では未対応のため無視 */ }
-      }
+      // 初回起動(チュートリアル表示中=tutorialSeen===falseの間)は、ATTの
+      // ダイアログをチュートリアルを閉じた後まで後回しにする(closeTutorial→
+      // _requestTrackingAuthorizationIfNeeded参照)。2回目以降の起動
+      // (tutorialSeen===true)は従来通りここで即座に要求する。
+      if (logState.settings.tutorialSeen) await this._requestTrackingAuthorizationIfNeeded();
       if (AdMob.initialize) await AdMob.initialize({});
       // バナー広告の実際のロード成否をリッスンする。updateBannerState()は
       // 「表示を試みたかどうか」ではなくこのイベントで分かる「実際に
@@ -3091,7 +3250,8 @@ const Native = {
     } catch (e) { /* 失敗しても無視 */ }
   },
   async showInterstitial(){
-    if (!this.isNativeApp() || isPremiumUnlocked()) return;
+    // チュートリアル表示中は広告を出さない(モーダル表示中と同じ扱い)。
+    if (!this.isNativeApp() || isPremiumUnlocked() || logState.ui.tutorialOpen) return;
     try {
       const AdMob = window.Capacitor.Plugins && window.Capacitor.Plugins.AdMob;
       if (!AdMob || !AdMob.prepareInterstitial) return;
@@ -4346,6 +4506,12 @@ function defaultLogState(){
       roundingMode: 'gosharokunyuu', // 'gosharokunyuu' | 'roundHalfUp' | 'floor'
       chipUnitYen: 1000,
       gameFeeRoundingUnit: 100, // ゲーム代金(場代)を1人あたりに割る時の端数切り上げ単位: 100|10|1(円)
+      // 初回起動チュートリアルを表示済みかどうか。新規インストール(保存データが
+      // 全く無い状態)でだけfalseから始まり、スキップ/最後まで進めるとtrueに
+      // なる。既存ユーザー(保存データはあるがこのキー自体が無い古いデータ)は
+      // mergeParsedLogState()側でtrueとして扱うため、ここのfalseは「本当に
+      // 新規インストールした場合」にしか効かない(loadLogState参照)。
+      tutorialSeen: false,
       presentationMode: false, // 演出モード: 終局ボタンを押すまで順位・収支を隠す
       isPremium: false, // 広告削除+記録し放題(買い切り課金)が有効か。ストアアプリのみ意味を持つ
       participantLinks: {}, // { プレイヤー名: {uid, username} } 同卓者としてアカウント紐付けされている場合のみ存在
@@ -4401,6 +4567,9 @@ function defaultLogState(){
       revealPeek: false,   // 現在発表中の順位について、タップして名前・得点まで見た状態か
       confirmEndMatch: false,   // 「対局を終了する」の誤タップ防止確認中か
       endMatchGameFeeInput: '', // 「対局を終了する」確認中に入力中のゲーム代金(合計・円)。空欄なら0円扱い
+      endMatchGameFeePayer: null, // ↑確認中に選択中の「場代を立て替えた人」の参加者ID
+      tutorialOpen: false,  // 初回起動チュートリアル(またはあとから「使い方」経由で再表示)を表示中か
+      tutorialSlide: 0,     // 表示中のスライド番号(0始まり)
       tiebreakDealerOpen: false, // 素点同点時の「終局時の親は誰ですか？」確認中か
       pendingHanchanScores: null,   // ↑確定待ちの素点(chooseTiebreakDealerで使う)
       pendingHanchanBusterOf: null, // ↑確定待ちの飛ばした人情報
@@ -4503,7 +4672,18 @@ function mergeParsedLogState(parsed){
   return {
     ...base,
     ...parsed,
-    settings: normalizeParticipantIds({ ...base.settings, ...(parsed.settings || {}) }),
+    settings: normalizeParticipantIds({
+      ...base.settings,
+      ...(parsed.settings || {}),
+      // 初回起動チュートリアル: 何らかの保存データが既に存在する(=このマージ
+      // 関数自体がここまで呼ばれている)時点で「既存ユーザー」であり、
+      // tutorialSeenというキー自体が無い(この機能より前のバージョンから
+      // 使っているユーザー)場合は表示済み(true)として扱う。parsed.settingsに
+      // このキーが明示的にあれば(真偽どちらでも)そちらを優先する。
+      tutorialSeen: (parsed.settings && 'tutorialSeen' in parsed.settings)
+        ? parsed.settings.tutorialSeen
+        : true,
+    }),
     matchHistory: Array.isArray(parsed.matchHistory) ? parsed.matchHistory : [],
     rulePresets: Array.isArray(parsed.rulePresets) ? parsed.rulePresets : [],
     memberPresets: Array.isArray(parsed.memberPresets) ? parsed.memberPresets : [],
@@ -4542,6 +4722,13 @@ function saveLogState(){
 
 const logState = loadLogState();
 if (logState.hanchans.length > 0) logState.ui.settingsOpen = false;
+// 初回起動チュートリアル: 新規インストール(tutorialSeen===false。既存ユーザーは
+// mergeParsedLogState()側でtrueに補正済みのため、ここに来るのは本当に初めて
+// 起動した場合だけ)であれば、起動直後から1回だけ自動的に開く。
+if (!logState.settings.tutorialSeen) {
+  logState.ui.tutorialOpen = true;
+  logState.ui.tutorialSlide = 0;
+}
 saveLogState(); // v1からの移行時などに、v2キーへ即座に書き直しておく
 applyTextSizeClass(); // 保存済みの文字サイズ設定を起動直後から反映する
 _observeChromeHeights(); // ヘッダー・下部ナビの実際の高さを計測し続ける(.stageのpadding用)
@@ -4641,6 +4828,43 @@ function activePlayerIds(){
 // このIDは変わらないが、控え交代で新しく入った人には必ず新しいIDを振る。
 function genParticipantId(){
   return 'p_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+}
+// 「場代を立て替えた人」の選択・表示用。アクティブな枠(settings.playerNames/
+// playerIds)に、控えメンバー機能が有効なら控え(benchNames/benchIds)も加えた
+// 全員を、{name, id}のペアの配列として返す(withBenchNamesの、IDも保持する版)。
+function allParticipantsWithIds(settings){
+  const count = settings.playerCount;
+  const activeNames = settings.playerNames.slice(0, count);
+  const activeIds = (settings.playerIds || []).slice(0, count);
+  const pairs = activeNames.map((name, i) => ({ name, id: activeIds[i] }));
+  if (settings.benchEnabled) {
+    const benchNames = settings.benchNames || [];
+    const benchIds = settings.benchIds || [];
+    benchNames.forEach((name, i) => { pairs.push({ name, id: benchIds[i] }); });
+  }
+  return pairs;
+}
+// 参加者ID(gameFeePayer等)から、その時点の名前を引く。
+function participantNameForId(settings, id){
+  if (!id) return null;
+  const match = allParticipantsWithIds(settings).find(p => p.id === id);
+  return match ? match.name : null;
+}
+// 「場代を立て替えた人」のデフォルト選択。この端末の自分(logState.account.uid)が
+// 同卓者としてアカウント紐付け(participantLinks)されている枠があればそれを
+// 代表入力者とみなし、無ければ先頭の参加者(枠1)をデフォルトにする。
+function defaultGameFeePayerId(settings){
+  const players = allParticipantsWithIds(settings);
+  const links = settings.participantLinks || {};
+  const myUid = logState.account.uid;
+  if (myUid) {
+    const linkedName = Object.keys(links).find(name => links[name] && links[name].uid === myUid);
+    if (linkedName) {
+      const match = players.find(p => p.name === linkedName);
+      if (match) return match.id;
+    }
+  }
+  return players.length ? players[0].id : null;
 }
 // calcHanchanResult/calcTotals expect a `players` array on the settings
 // object; logState.settings only stores playerNames+playerCount, so merge
@@ -4992,6 +5216,11 @@ function requestEndMatch(){
   if (logState.hanchans.length === 0) return;
   logState.ui.confirmEndMatch = true;
   logState.ui.endMatchGameFeeInput = ''; // 確認ダイアログを開くたびに空欄から始める
+  logState.ui.endMatchGameFeePayer = defaultGameFeePayerId(logState.settings);
+  scheduleRenderApp();
+}
+function setEndMatchGameFeePayer(id){
+  logState.ui.endMatchGameFeePayer = id;
   scheduleRenderApp();
 }
 function cancelEndMatch(){
@@ -5013,7 +5242,8 @@ function confirmEndMatch(){
   logState.ui.confirmEndMatch = false;
   // 無料枠(FREE_MATCH_LIMIT)を超えて新規保存しようとした場合は、保存フローに進まず
   // ペイウォールを表示する。半荘データ(hanchans)はここでは一切消さない。
-  if (!isPremiumUnlocked() && logState.matchHistory.length >= FREE_MATCH_LIMIT) {
+  // チュートリアル表示中はペイウォールを出さない(モーダル表示中と同じ扱い)。
+  if (!logState.ui.tutorialOpen && !isPremiumUnlocked() && logState.matchHistory.length >= FREE_MATCH_LIMIT) {
     logState.ui.paywallOpen = true;
     logState.ui.paywallSource = 'archive';
     logState.ui.paywallErrorMsg = null;
@@ -5035,6 +5265,9 @@ function archiveCurrentMatch(){
   const gameFeeRounding = logState.settings.gameFeeRoundingUnit || 100;
   const gameFeePersonCount = withBenchNames(activePlayers(), logState.settings).length;
   const gameFeePerPerson = calcGameFeePerPerson(gameFee, gameFeeRounding, gameFeePersonCount);
+  // 場代を立て替えた人(参加者ID)。ゲーム代が0円の時は選択欄自体を出していない
+  // ため、意味を持たないgameFeePayerを保存しない(null)。
+  const gameFeePayer = gameFee > 0 ? logState.ui.endMatchGameFeePayer : null;
   const entry = {
     id: 'm' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
     startedAt: logState.currentMatchStartedAt || new Date().toISOString(),
@@ -5043,7 +5276,7 @@ function archiveCurrentMatch(){
     settingsSnapshot: JSON.parse(JSON.stringify(logState.settings)),
     hanchans: JSON.parse(JSON.stringify(logState.hanchans)),
     chips: JSON.parse(JSON.stringify(logState.chips)),
-    gameFee, gameFeeRounding, gameFeePerPerson,
+    gameFee, gameFeeRounding, gameFeePerPerson, gameFeePayer,
   };
   if (participantUids.length > 0) {
     entry.participantUids = participantUids;
@@ -5074,6 +5307,7 @@ function archiveCurrentMatch(){
   logState.ui.revealPeek = false;
   logState.ui.confirmEndMatch = false;
   logState.ui.endMatchGameFeeInput = '';
+  logState.ui.endMatchGameFeePayer = null;
   cancelEditHanchan_noRender();
   saveLogState();
   scheduleRenderApp();
@@ -5139,7 +5373,7 @@ function closePaywall(){
 // ハンバーガーメニュー最上部の「課金する」から任意に開く入口(対局終了時の
 // 自動ペイウォールとは別経路。既にプレミアムなら何もしない)。
 function openPaywallFromMenu(){
-  if (isPremiumUnlocked()) return;
+  if (isPremiumUnlocked() || logState.ui.tutorialOpen) return;
   logState.ui.paywallOpen = true;
   logState.ui.paywallSource = 'menu';
   logState.ui.paywallErrorMsg = null;
@@ -6568,11 +6802,13 @@ function renderEndMatchControls(isPresentationDone){
   if (logState.hanchans.length === 0) return '';
   if (logState.ui.confirmEndMatch) {
     // 割る人数は、控えメンバーを含めた参加者全員(withBenchNames参照)。
-    const personCount = withBenchNames(activePlayers(), logState.settings).length;
+    const feePlayers = allParticipantsWithIds(logState.settings);
+    const personCount = feePlayers.length;
     const feeInput = logState.ui.endMatchGameFeeInput;
     const fee = parseInt(feeInput, 10) || 0;
     const unit = logState.settings.gameFeeRoundingUnit || 100;
     const perPerson = calcGameFeePerPerson(fee, unit, personCount);
+    const payerId = logState.ui.endMatchGameFeePayer;
     return `
       <div class="end-match-confirm">
         <span>この対局を終了して履歴に保存しますか？</span>
@@ -6587,6 +6823,13 @@ function renderEndMatchControls(isPresentationDone){
           </div>
           ${fee > 0 ? `<div class="game-fee-preview">1人あたり ${formatYenPlain(perPerson)}円（${personCount}人で割り端数切り上げ）</div>` : ''}
         </div>
+        ${fee > 0 ? `
+        <div class="settings-row">
+          <div class="lbl">場代を立て替えた人</div>
+          <select class="text-input" onchange="setEndMatchGameFeePayer(this.value)">
+            ${feePlayers.map(p => `<option value="${escKey(p.id)}" ${p.id===payerId?'selected':''}>${escapeHtml(p.name)}</option>`).join('')}
+          </select>
+        </div>` : ''}
         <div class="end-match-confirm-btns">
           <button class="preset-btn" onclick="cancelEndMatch()">キャンセル</button>
           <button class="preset-btn danger" onclick="confirmEndMatch()">終了して保存</button>
@@ -6630,7 +6873,23 @@ function renderStickyHeader(s, totals){
   if (!presentation) {
     const order = [...players].sort((a,b)=> totals.money[b]-totals.money[a]);
     const topMoney = order.length ? totals.money[order[0]] : 0;
-    return `<div class="sticky-header">${roomStatusHtml}${modeSwitchHtml}${totalCardsHtml(order, totals, topMoney, s.participantLinks)}${renderEndMatchControls(false)}</div>`;
+    // ①: 「対局を終了する」確認中に入力されている(まだ保存はしていない)
+    // ゲーム代金・立て替えた人をもとに、場代込みの金額・支払い一覧をこの
+    // 結果発表画面でもその場でプレビューする(対局履歴の詳細と同じ見せ方)。
+    let gameFeePerPersonForCards = 0;
+    let paymentsPreviewHtml = '';
+    if (logState.ui.confirmEndMatch) {
+      const fee = parseInt(logState.ui.endMatchGameFeeInput, 10) || 0;
+      if (fee > 0) {
+        const feePlayers = withBenchNames(activePlayers(), s);
+        const unit = s.gameFeeRoundingUnit || 100;
+        gameFeePerPersonForCards = calcGameFeePerPerson(fee, unit, feePlayers.length);
+        const payerName = participantNameForId(s, logState.ui.endMatchGameFeePayer);
+        const finalAmounts = applyGameFeeToMoney(totals.money, feePlayers, gameFeePerPersonForCards, payerName);
+        paymentsPreviewHtml = renderSettlementPaymentsHtml(calcSettlementPayments(finalAmounts), 'shareLiveSettlementPayments()');
+      }
+    }
+    return `<div class="sticky-header">${roomStatusHtml}${modeSwitchHtml}${totalCardsHtml(order, totals, topMoney, s.participantLinks, null, gameFeePerPersonForCards)}${renderEndMatchControls(false)}${paymentsPreviewHtml}</div>`;
   }
 
   if (!logState.ui.revealActive) {
@@ -6816,7 +7075,12 @@ function renderHistoryDetail(id){
   const gameFee = m.gameFee || 0;
   const gameFeeRounding = m.gameFeeRounding || 100;
   const gameFeePerPerson = m.gameFeePerPerson || 0;
-  const gameFeePersonCount = withBenchNames(s.playerNames.slice(0, s.playerCount), s).length;
+  const feePlayers = withBenchNames(s.playerNames.slice(0, s.playerCount), s);
+  const gameFeePersonCount = feePlayers.length;
+  // gameFeePayerが無い(この機能より前に保存された)既存データは、代表入力者
+  // (defaultGameFeePayerId、現在のアカウント紐付けから推定)が立て替えたものとして扱う。
+  const payerId = m.gameFeePayer || defaultGameFeePayerId(s);
+  const payerName = participantNameForId(s, payerId);
   const gameFeeHtml = `
     <div class="settings-row" style="margin-top:10px;">
       <div class="lbl">ゲーム代金(合計)</div>
@@ -6828,7 +7092,18 @@ function renderHistoryDetail(id){
         <button class="preset-btn ${gameFeeRounding===1?'active':''}" onclick="setArchiveGameFeeRounding('${escKey(id)}', 1)">1円単位</button>
       </div>
       ${gameFeePerPerson > 0 ? `<div class="game-fee-preview">1人あたり ${formatYenPlain(gameFeePerPerson)}円（${gameFeePersonCount}人で割り端数切り上げ）</div>` : ''}
+      ${gameFee > 0 ? `
+      <div class="lbl" style="margin-top:6px;">場代を立て替えた人</div>
+      <select class="text-input" onchange="setArchiveGameFeePayer('${escKey(id)}', this.value)">
+        ${feePlayers.map(name => {
+          const pid = (allParticipantsWithIds(s).find(p => p.name === name) || {}).id;
+          return `<option value="${escKey(pid||'')}" ${pid===payerId?'selected':''}>${escapeHtml(name)}</option>`;
+        }).join('')}
+      </select>` : ''}
     </div>`;
+  const finalAmounts = applyGameFeeToMoney(totals.money, feePlayers, gameFeePerPerson, payerName);
+  const payments = calcSettlementPayments(finalAmounts);
+  const paymentsHtml = renderSettlementPaymentsHtml(payments, `shareArchiveSettlementPayments('${escKey(id)}')`);
 
   const titleHtml = editingTitle
     ? `<input class="text-input" id="archiveTitleInput" value="${escapeHtml(m.title||'')}" placeholder="対局メモ・タイトル（例: 〇〇杯 第3戦）" onchange="saveArchiveTitle('${escKey(id)}', this.value)" onblur="saveArchiveTitle('${escKey(id)}', this.value)">`
@@ -6852,6 +7127,7 @@ function renderHistoryDetail(id){
       ${CloudSync.isAvailable() && order.some(p => !s.participantLinks[p]) ? `<div class="history-reminder">💡 ゲストのプレイヤー名をタップすると、結果受け取りリンクを送れます</div>` : ''}
       ${chipSum !== 0 ? `<div class="check-banner bad" style="margin-top:8px;">⚠ チップ合計 ${chipSum>0?'+':''}${chipSum}枚（ゼロサムになっていません）</div>` : ''}
       ${gameFeeHtml}
+      ${paymentsHtml}
       ${renderHanchanLog(m.hanchans, settingsForCalc, { readOnly: true })}
       <div class="history-detail-actions">
         <button class="mentsu-add" onclick="shareMatchResult('${escKey(id)}')">📤 結果をシェア</button>
@@ -6899,6 +7175,54 @@ function setArchiveGameFeeRounding(id, unit){
   _recomputeArchiveGameFeePerPerson(m);
   saveLogState();
   scheduleRenderApp();
+}
+// 場代を立て替えた人を後から変更する。1人あたりの金額自体は変わらないので
+// (gameFeePerPersonは人数・金額・単位だけで決まる)再計算は不要。
+function setArchiveGameFeePayer(id, value){
+  const m = logState.matchHistory.find(x => x.id === id);
+  if (!m) return;
+  m.gameFeePayer = value || null;
+  saveLogState();
+  scheduleRenderApp();
+}
+// 支払い一覧(「Aさん → Bさん 金額円」の形式)の描画。shareHandlerCallは
+// onclick属性にそのまま埋め込む呼び出し式(例: "shareArchiveSettlementPayments('m1')")。
+function renderSettlementPaymentsHtml(payments, shareHandlerCall){
+  const rows = payments.length
+    ? payments.map(p => `<div class="settlement-payment-row"><span>${escapeHtml(p.from)} → ${escapeHtml(p.to)}</span><b>${formatYenPlain(p.amount)}円</b></div>`).join('')
+    : `<div class="hint">支払いはありません(全員ちょうど精算済みです)</div>`;
+  return `
+    <div class="settlement-payments">
+      <div class="settlement-payments-head">
+        <span>💸 支払い一覧</span>
+        <button class="share-icon-btn" onclick="${shareHandlerCall}" title="支払い一覧を共有">📤</button>
+      </div>
+      ${rows}
+    </div>`;
+}
+// LINEなどにそのまま貼れる、支払い一覧のプレーンテキスト版。
+function buildSettlementPaymentsText(payments){
+  if (payments.length === 0) return '支払いはありません(全員ちょうど精算済みです)';
+  return payments.map(p => `${p.from} → ${p.to}　${formatYenPlain(p.amount)}円`).join('\n');
+}
+// 保存済みの対局(m)の、場代を立て替えた人の参加者ID→名前の解決と、場代込みの
+// 最終額・支払い一覧をまとめて計算する(renderHistoryDetail・
+// shareArchiveSettlementPaymentsの両方から使う共通処理)。
+function computeArchiveSettlementPayments(m){
+  const s = m.settingsSnapshot;
+  const players = participantNamesFor(m.hanchans, s.playerNames.slice(0, s.playerCount));
+  const totals = calcTotals(m.hanchans, m.chips, { ...s, players });
+  const feePlayers = withBenchNames(s.playerNames.slice(0, s.playerCount), s);
+  const gameFeePerPerson = m.gameFeePerPerson || 0;
+  const payerId = m.gameFeePayer || defaultGameFeePayerId(s);
+  const payerName = participantNameForId(s, payerId);
+  const finalAmounts = applyGameFeeToMoney(totals.money, feePlayers, gameFeePerPerson, payerName);
+  return calcSettlementPayments(finalAmounts);
+}
+function shareArchiveSettlementPayments(id){
+  const m = logState.matchHistory.find(x => x.id === id);
+  if (!m) return;
+  shareText(buildSettlementPaymentsText(computeArchiveSettlementPayments(m)), '支払い一覧');
 }
 function requestDeleteArchive(id){
   logState.ui.confirmDeleteArchiveId = id;
@@ -7462,6 +7786,19 @@ function shareCurrentResult(){
   const header = order.length ? `🀄 現在${order[0]}さんがトップ！収支${formatMoney(totals.money[order[0]])}` : '';
   shareText(buildShareText(players, totals, header));
 }
+// 「対局を終了する」確認中、まだ保存前の支払い一覧プレビューを共有する
+// (renderStickyHeader参照。保存済みの対局はshareArchiveSettlementPayments)。
+function shareLiveSettlementPayments(){
+  const s = settingsWithPlayers();
+  const totals = calcTotals(logState.hanchans, logState.chips, s);
+  const fee = parseInt(logState.ui.endMatchGameFeeInput, 10) || 0;
+  const feePlayers = withBenchNames(activePlayers(), logState.settings);
+  const unit = logState.settings.gameFeeRoundingUnit || 100;
+  const perPerson = calcGameFeePerPerson(fee, unit, feePlayers.length);
+  const payerName = participantNameForId(logState.settings, logState.ui.endMatchGameFeePayer);
+  const finalAmounts = applyGameFeeToMoney(totals.money, feePlayers, perPerson, payerName);
+  shareText(buildSettlementPaymentsText(calcSettlementPayments(finalAmounts)), '支払い一覧');
+}
 function shareMatchResult(id){
   const m = logState.matchHistory.find(x => x.id === id);
   if (!m) return;
@@ -7663,7 +8000,69 @@ function renderHelpModal(){
           <button class="history-close" onclick="closeHelpModal()">×</button>
         </div>
         <div class="history-modal-body">
+          <button class="mentsu-add" onclick="openTutorialFromHelp()">🎬 チュートリアルを見直す</button>
           <ol class="help-steps">${stepsHtml}</ol>
+        </div>
+      </div>
+    </div>`;
+}
+
+/* ---- 初回起動チュートリアル(4枚スライド) ----
+   文言は「使い方」(HELP_STEPS)と揃えたトーンで、画像に頼らず自己完結した
+   テキスト+絵文字アイコンのスライドにする(初回起動時にまだネットワークが
+   不安定な環境でも、画像読み込み待ちでチュートリアル自体が崩れないように
+   するため)。 ---- */
+const TUTORIAL_SLIDES = [
+  { icon: '🀄', title: '点数計算', body: '翻・符を選ぶだけで点数がわかります(三人麻雀にも対応)' },
+  { icon: '📋', title: '得点記録', body: '半荘ごとの素点を入れると、ウマ・オカ込みで自動集計します' },
+  { icon: '💰', title: '精算', body: 'レート・チップ・場代まで自動で計算します' },
+  { icon: '👥', title: 'フレンド', body: '同卓者を指定すると、対局結果がみんなに届きます' },
+];
+// 「使い方」モーダルの「🎬 チュートリアルを見直す」から呼ぶ。先にヘルプ
+// モーダル自体を閉じてから開く(2つのモーダルが同時に表示されないように)。
+// 見直す時はtutorialSeenに触れない(既にtrueのまま)。
+function openTutorialFromHelp(){
+  logState.ui.helpOpen = false;
+  logState.ui.tutorialOpen = true;
+  logState.ui.tutorialSlide = 0;
+  scheduleRenderApp();
+}
+function nextTutorialSlide(){
+  if (logState.ui.tutorialSlide < TUTORIAL_SLIDES.length - 1) logState.ui.tutorialSlide++;
+  scheduleRenderApp();
+}
+// 「スキップ」「はじめる」どちらも、最終的にチュートリアルを閉じて
+// tutorialSeenを確定させる(既にtrueの場合も含め、常にtrueにして良い)処理は
+// 共通。初回起動(閉じるまでATTダイアログを後回しにしていた場合のみ該当)は
+// ここで改めてATTを要求する(_requestTrackingAuthorizationIfNeeded側で
+// 既に確認済みなら何もしない)。
+function closeTutorial(){
+  logState.ui.tutorialOpen = false;
+  logState.settings.tutorialSeen = true;
+  saveLogState();
+  scheduleRenderApp();
+  Native._requestTrackingAuthorizationIfNeeded();
+}
+function skipTutorial(){ closeTutorial(); }
+function finishTutorial(){ closeTutorial(); }
+function renderTutorialModal(){
+  const root = document.getElementById('tutorialModalRoot');
+  if (!root) return;
+  if (!logState.ui.tutorialOpen) { root.innerHTML = ''; return; }
+  const i = Math.min(logState.ui.tutorialSlide, TUTORIAL_SLIDES.length - 1);
+  const slide = TUTORIAL_SLIDES[i];
+  const isLast = i === TUTORIAL_SLIDES.length - 1;
+  const dots = TUTORIAL_SLIDES.map((_, idx) => `<span class="tutorial-dot ${idx===i?'active':''}"></span>`).join('');
+  root.innerHTML = `
+    <div class="tutorial-overlay">
+      <div class="tutorial-card">
+        <div class="tutorial-icon">${slide.icon}</div>
+        <div class="tutorial-title">${escapeHtml(slide.title)}</div>
+        <div class="tutorial-body">${escapeHtml(slide.body)}</div>
+        <div class="tutorial-dots">${dots}</div>
+        <div class="tutorial-actions">
+          ${isLast ? '' : `<button class="preset-btn" onclick="skipTutorial()">スキップ</button>`}
+          <button class="preset-btn danger" onclick="${isLast ? 'finishTutorial()' : 'nextTutorialSlide()'}">${isLast ? 'はじめる' : '次へ'}</button>
         </div>
       </div>
     </div>`;
@@ -8321,6 +8720,7 @@ function renderAppInner(){
   `;
   safeRender(() => { if (onLog) renderLog(); else render(); }, onLog ? 'renderLog' : 'render', onLog ? 'logTab' : 'calcTab');
   safeRender(renderHistoryModal, 'renderHistoryModal');
+  safeRender(renderTutorialModal, 'renderTutorialModal');
   safeRender(renderPaywallModal, 'renderPaywallModal');
   safeRender(renderTiebreakDealerModal, 'renderTiebreakDealerModal');
   safeRender(renderAccountModal, 'renderAccountModal');
@@ -8361,7 +8761,7 @@ function _bannerShouldShow(onLog){
     || logState.ui.accountModalOpen || logState.ui.friendPickerOpen
     || logState.ui.loginPromptOpen || logState.ui.friendsListOpen
     || logState.ui.addFriendOpen || logState.ui.helpOpen || logState.ui.otherMenuOpen
-    || logState.ui.tiebreakDealerOpen;
+    || logState.ui.tiebreakDealerOpen || logState.ui.tutorialOpen;
   return Native.isNativeApp() && onLog && !modalOpen && !isPremiumUnlocked();
 }
 function updateBannerState(onLog){
