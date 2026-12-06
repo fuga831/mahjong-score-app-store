@@ -4258,11 +4258,20 @@ const CloudSync = {
   // 検出し続ける(以前は起動時の一度きりのクエリだったため、既にアプリを
   // 開いている間に卓が作られても次回起動まで気付けなかった)。
   async subscribeRoomInvites(){
-    if (!this.isAvailable() || this._inviteListenerId) return;
+    if (!this.isAvailable()) return;
     try {
       const Firestore = window.Capacitor.Plugins && window.Capacitor.Plugins.FirebaseFirestore;
       const myUid = logState.account.uid;
       if (!myUid) return;
+      // ⚠️(不具合修正): 既存の購読があっても早期returnせず、必ず一度外してから
+      // 現在のuidで張り直す。アカウント削除で新しい匿名uidに切り替わった後も
+      // CloudSync.init()(_doInit→ここ)は再度呼ばれるが、以前はここで
+      // 早期returnしていたため、古いuid宛てのクエリのまま購読が残り続け、
+      // 新しいアカウントでは卓の招待に一切気付けなくなっていた。
+      if (this._inviteListenerId) {
+        await Firestore.removeSnapshotListener({ callbackId: this._inviteListenerId }).catch(() => {});
+        this._inviteListenerId = null;
+      }
       const listener = await Firestore.addCollectionSnapshotListener({
         reference: 'rooms',
         compositeFilter: { type: 'and', queryConstraints: [
@@ -8312,7 +8321,20 @@ async function confirmDeleteAccountFromMenu(){
   // isPremiumはどちらもアカウントとは独立した情報のため削除しない)。
   logState.account = defaultLogState().account;
   logState.friends = [];
+  // ⚠️(不具合修正): 卓(room)に参加したまま(ホスト・閲覧者とも)アカウントを
+  // 削除すると、以前はlogState.roomを直接nullにするだけで、視聴者プレゼンスの
+  // 30秒ごとのハートビートタイマー(CloudSync._viewerHeartbeatTimer)や各種
+  // リアルタイム購読が止まらないまま残っていた。ハートビートは呼ばれる
+  // 都度その時点のlogState.account.uid(=この直後に確立する新しい匿名uid)を
+  // 読むため、削除前の古い卓へ新アカウントとして書き込み続けてしまう。
+  if (logState.room && logState.room.roomId) {
+    CloudSync.leaveRoom();
+    CloudSync.unsubscribeViewers();
+    if (!logState.room.isHost) CloudSync.stopViewerPresence(logState.room.roomId);
+  }
   logState.room = null;
+  logState.ui.roomView = null;
+  logState.ui.roomViewerList = [];
   logState.ui.confirmDeleteAccount = false;
   logState.ui.deleteAccountErrorMsg = null;
   logState.ui.otherMenuOpen = false;
