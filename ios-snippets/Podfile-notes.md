@@ -39,7 +39,7 @@ Capacitorの標準テンプレートには含まれていないため、`pod ins
 `ios/App/Podfile` の `target 'App' do` ブロック内に追記してください:
 
 ```ruby
-platform :ios, '13.0'
+platform :ios, '15.0'
 
 target 'App' do
   capacitor_pods
@@ -50,9 +50,15 @@ end
 
 ## 2. 最低iOSバージョン
 
-Firebase iOS SDKの比較的新しいバージョンは iOS 13 以上を要求することが多い。
-Capacitor 6系の標準テンプレートも既に `platform :ios, '13.0'` 前後になっているはずだが、
-`pod install` 時にバージョン不足のエラーが出た場合はここを確認・引き上げること。
+⚠️ Podfile.lockをコミットしていないため、CodemagicでのビルドはCI実行時点で
+取得可能な最新バージョンのPodに毎回解決される。2026年12月、Firebase iOS SDK・
+Google Mobile Ads SDK・gRPC-Core等の最新バージョンがいずれも最低iOS 15.0を
+要求するようになったことでビルドが失敗したため、`platform :ios`・
+`ios/App/App.xcodeproj/project.pbxproj`の`IPHONEOS_DEPLOYMENT_TARGET`を
+13.0→15.0へ引き上げて対応した(両方とも必ず同じ値に揃えること)。
+`pod install`時にバージョン不足のエラーが出た場合は、エラーメッセージが
+示す「range of supported deployment target versions」の下限を確認し、
+この2箇所を同じ値まで引き上げること。
 
 ## 3. GoogleService-Info.plist の配置
 
