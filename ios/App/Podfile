@@ -62,7 +62,19 @@ target 'App' do
 end
 
 post_install do |installer|
+  # ⚠️(不具合修正): Capacitorの assertDeploymentTarget(@capacitor/ios/scripts/
+  # pods_helpers.rb)は、各Podターゲットの IPHONEOS_DEPLOYMENT_TARGET が
+  # 13.0未満の場合にだけ13.0へ引き上げる、という決め打ちの実装になっている
+  # (このPodfile冒頭の `platform :ios` の値を一切参照していない)。そのため、
+  # GTMSessionFetcherのプライバシーマニフェスト用リソースバンドルやgRPC-C++
+  # など、CocoaPods側が内部的に13.0のまま生成する一部のターゲットは、
+  # `platform :ios` を15.0へ上げても13.0に取り残され、Firebase/Google
+  # Mobile Ads SDK等が要求する最低iOS 15.0との不一致でアーカイブが失敗した
+  # (Codemagicでの実際の失敗で確認)。assertDeploymentTarget に続けて、
+  # 全ターゲットの IPHONEOS_DEPLOYMENT_TARGET をこのPodfileの実際の最低
+  # バージョンまで強制的に引き上げる(下のMIN_IOS_VERSIONを唯一の正とする)。
   assertDeploymentTarget(installer)
+  min_ios_version = Gem::Version.new('15.0')
   # Xcode 15以降の「User Script Sandboxing」は、Podの各ターゲットに含まれる
   # スクリプトフェーズ(「Create Symlinks to Header Folders」等)のファイル
   # システムアクセスを制限する。宣言したoutputの外にアクセスするスクリプトが
@@ -73,6 +85,10 @@ post_install do |installer|
   # 無効化する。
   installer.pods_project.targets.each do |target|
     target.build_configurations.each do |config|
+      current_str = config.build_settings['IPHONEOS_DEPLOYMENT_TARGET']
+      if current_str && !current_str.to_s.strip.empty? && Gem::Version.new(current_str.to_s) < min_ios_version
+        config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = min_ios_version.to_s
+      end
       config.build_settings['ENABLE_USER_SCRIPT_SANDBOXING'] = 'NO'
     end
   end
