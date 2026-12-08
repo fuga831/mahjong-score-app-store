@@ -36,8 +36,13 @@
 //   usernames/{normalizedUsername}      -> { uid }
 //   users/{uid}                          -> { username, matchCount, pushToken, isPremium, ... }
 //   users/{uid}/friends/{friendUid}      -> { uid, username, addedAt }
-//   users/{uid}/matchHistory/{matchId}   -> { ...対局データ, participantUids, recordedBy }
-//   rooms/{roomId}                       -> { hostUid, participants, participantUids, status, hanchans, chips, ... }
+//   users/{uid}/matchHistory/{matchId}   -> { ...対局データ, participantUids, recordedBy,
+//                                              gameFee, gameFeeRounding, gameFeePerPerson,
+//                                              gameFeePayer }
+//   rooms/{roomId}                       -> { hostUid, participants, participantUids, status,
+//                                              settings, hanchans, chips, revealActive, revealStep,
+//                                              revealPeek, createdAt, updatedAt }
+//   rooms/{roomId}/viewers/{uid}         -> { name, lastSeen } 閲覧者のプレゼンス(視聴者数表示用)
 //   claimTokens/{token}                  -> { matchId, playerSlot, hostUid, token, createdAt,
 //                                              expiresAt, used, usedBy, matchData }
 //                                          ゲストプレイヤーへの結果受け取りリンク(Universal Links)用。
@@ -148,6 +153,14 @@ service cloud.firestore {
           && get(/databases/$(database)/documents/claimTokens/$(request.resource.data.claimToken)).data.expiresAt > request.time.toMillis();
 
         // 確定済みの記録は変更不可(過去の記録を後から書き換えられないように)。
+        // ⚠️ gameFee/gameFeeRounding/gameFeePerPerson/gameFeePayer(ゲーム代金・
+        // 場代・立て替えた人)を対局履歴から後から編集する機能(setArchiveGameFee/
+        // setArchiveGameFeeRounding/setArchiveGameFeePayer)は、タイトル・メモの
+        // 編集(saveArchiveTitle)と同じくローカル保存(saveLogState)のみで
+        // 完結させており、Firestore側のこのドキュメントへは書き戻さない設計に
+        // している(そのため上のupdate:falseはこの編集機能と矛盾しない)。将来、
+        // 編集結果をFirestore側・同卓者へも同期したくなった場合は、この4
+        // フィールドだけに限定したupdateルールを別途追加すること。
         allow update: if false;
         // 自分の記録は自分で削除できる(対局履歴モーダルの削除機能)。
         allow delete: if isSelf(uid);
@@ -191,16 +204,34 @@ service cloud.firestore {
     match /rooms/{roomId} {
       // 参加者(ホスト・閲覧者とも)のみ読める。
       allow get: if isSignedIn() && request.auth.uid in resource.data.participantUids;
-      // checkActiveRoomInviteの「自分が参加者に含まれるactiveな卓を探す」
-      // クエリのために、参加者であればlistも許可する(Firestoreのlistルールは
-      // クエリ結果の各ドキュメントに対して評価されるため、
-      // 実質的にparticipantUids array-containsの絞り込みと組み合わせて安全)。
-      allow list: if isSignedIn();
+      // subscribeRoomInvites/recheckActiveRoomの「自分が参加者に含まれるactiveな
+      // 卓を探す」クエリのために、参加者であればlistも許可する。
+      // ⚠️(不具合修正): 以前はisSignedIn()だけで、サインイン済みであれば誰でも
+      // 他人の卓を含む全rooms一覧を取得できてしまっていた。Firestoreのlistルールは
+      // クエリ結果の各ドキュメントに対して評価されるため、getと同じ
+      // 「自分がparticipantUidsに含まれる」条件に揃え、参加者本人だけが
+      // 自分の関係する卓だけを一覧できるようにした。
+      allow list: if isSignedIn() && request.auth.uid in resource.data.participantUids;
       // 卓の作成はhostUidが自分自身の場合のみ。
       allow create: if isSignedIn() && request.resource.data.hostUid == request.auth.uid;
       // 更新はホストのみ(代表入力者は1卓につき1人、という設計を反映)。
       allow update: if isSignedIn() && resource.data.hostUid == request.auth.uid;
       allow delete: if isSignedIn() && resource.data.hostUid == request.auth.uid;
+
+      // ---- rooms/{roomId}/viewers/{uid}: 視聴者数(プレゼンス) ----
+      // 閲覧者が「この卓を表示している間」だけ自分のuidドキュメントを置く
+      // ({name, lastSeen})。ホスト自身はここへは書き込まない(卓の存在自体が
+      // ホストの在席を意味するため)。
+      match /viewers/{uid} {
+        // 読めるのはこの卓の参加者(ホスト・閲覧者とも)だけ。
+        allow get, list: if isSignedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.participantUids;
+        // 書き込めるのは本人の、かつ自分がこの卓の参加者である場合のドキュメントのみ。
+        allow create, update: if isSelf(uid)
+          && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.participantUids;
+        // 卓を離れる・バックグラウンドに行った時の自己削除。
+        allow delete: if isSelf(uid);
+      }
     }
   }
 }
