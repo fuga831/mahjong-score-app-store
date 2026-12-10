@@ -4714,7 +4714,7 @@ function defaultLogState(){
       endMatchGameFeePayer: null, // ↑確認中に選択中の「場代を立て替えた人」の参加者ID
       tutorialOpen: false,  // 初回起動チュートリアル(またはあとから「使い方」経由で再表示)を表示中か
       tutorialSlide: 0,     // 表示中のスライド番号(0始まり)
-      tiebreakDealerOpen: false, // 素点同点時の「終局時の親は誰ですか？」確認中か
+      tiebreakDealerOpen: false, // 素点同点時の「開局時の親は誰ですか？」確認中か
       pendingHanchanScores: null,   // ↑確定待ちの素点(chooseTiebreakDealerで使う)
       pendingHanchanBusterOf: null, // ↑確定待ちの飛ばした人情報
       // 閲覧のみの同卓者(isRoomViewerOnly())が代表入力者から受信した表示専用の
@@ -5671,7 +5671,7 @@ function recordHanchan(){
   players.forEach(p => { if (scores[p] < 0 && logState.ui.formBuster[p]) busterOf[p] = logState.ui.formBuster[p]; });
 
   if (hasScoreTie(scores, players)) {
-    // 同点者がいる場合、自動で順位を決めず「終局時の親は誰か」を聞いてから
+    // 同点者がいる場合、自動で順位を決めず「開局時の親は誰か」を聞いてから
     // 確定する(finalizeRecordHanchanはchooseTiebreakDealer経由で呼ばれる)。
     logState.ui.tiebreakDealerOpen = true;
     logState.ui.pendingHanchanScores = scores;
@@ -5687,7 +5687,7 @@ function closeTiebreakDealerPrompt(){
   logState.ui.pendingHanchanBusterOf = null;
   scheduleRenderApp();
 }
-// 「終局時の親は誰ですか？」で1人選んだ時。選ばれた親を起点に、時計回りの
+// 「開局時の親は誰ですか？」で1人選んだ時。選ばれた親を起点に、時計回りの
 // 座順(プレイヤー入力欄の並び順=activePlayers())での巡目距離が近い人ほど
 // 同点内で上位になる(resolveTiesByDealer参照。親自身が同点者に含まれれば
 // 親が自動的に最上位)。
@@ -8141,7 +8141,7 @@ function renderPaywallModal(){
     </div>`;
 }
 
-/* ---- 素点同点時の「終局時の親は誰ですか？」確認モーダル ---- */
+/* ---- 素点同点時の「開局時の親は誰ですか？」確認モーダル ---- */
 // キャンセルすると素点フォームの入力内容はそのまま残るので、ユーザーは
 // スコアを見直すか、もう一度「この半荘を記録」を押して選び直せる。
 function renderTiebreakDealerModal(){
@@ -8153,11 +8153,11 @@ function renderTiebreakDealerModal(){
     <div class="history-modal-overlay">
       <div class="history-modal">
         <div class="history-modal-head">
-          <span class="history-modal-title">終局時の親は誰ですか？${termTipBtn('tiebreakDealer')}</span>
+          <span class="history-modal-title">開局時の親は誰ですか？${termTipBtn('tiebreakDealer')}</span>
           <button class="history-close" onclick="closeTiebreakDealerPrompt()">×</button>
         </div>
         <div class="history-modal-body">
-          <p class="paywall-copy">素点が同点のプレイヤーがいます。同点内の順位を自動で決めるため、この半荘が終わった時点の親を選んでください。</p>
+          <p class="paywall-copy">素点が同点のプレイヤーがいます。同点内の順位を自動で決めるため、この半荘が始まった時点の親を選んでください。</p>
           <div class="history-list">
             ${players.map(p => `
               <div class="history-card" onclick="chooseTiebreakDealer('${escKey(p)}')">
